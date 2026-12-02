@@ -2,7 +2,7 @@ name: astrbot_plugin_ai_image_detector
 display_name: AI 图片检测（水印识别）
 desc: "发送 /AI吗 + 图片，检测 OpenAI 来源水印；可选 Sightengine 补充判断。"
 short_desc: "发 /AI吗 + 图片，检测 OpenAI 来源水印；可选 Sightengine 补充判断。"
-version: v0.2.1
+version: v0.2.2
 author: Hitori2136
 repo: https://github.com/Hitori2136/astrbot_plugin_ai_image_detector
 astrbot_version: ">=4.16,<5"

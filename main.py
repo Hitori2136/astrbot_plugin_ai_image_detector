@@ -11,7 +11,7 @@
 （``POST /v1/content_provenance_checks``），根据返回的 ``c2pa`` / ``synthid``
 结果判断图片是否携带 OpenAI 系（ChatGPT / DALL·E / Sora）的来源信号。
 如果未检测到 OpenAI 水印、且开启了 Sightengine 补充检测，再把图片交给
-Sightengine 的 genai 视觉模型，用其 AI 生成概率给出参考结论。
+Sightengine 的 genai 视觉模型，用其模型评分给出参考结论。
 
 API 文档：
 * https://developers.openai.com/api/docs/guides/content-provenance
@@ -501,7 +501,7 @@ class DetectionResult:
 class SightengineResult:
     """一次 Sightengine genai 检测的结论。"""
 
-    #: 模型给出的 AI 生成概率（0-1）；None 表示没有拿到有效分数
+    #: 模型给出的评分（0-1，越高越可能是 AI 生成）；None 表示没有拿到有效分数
     score: float | None = None
     #: 出错的简要说明（None 表示调用成功）
     error: str | None = None
@@ -516,7 +516,7 @@ class SightengineResult:
 
 
 def sightengine_verdict(score: float) -> str:
-    """把 0-1 的 AI 生成概率翻译成三档结论。"""
+    """把 0-1 的模型评分翻译成三档结论。"""
     if score >= SIGHTENGINE_LIKELY_THRESHOLD:
         return "很像 AI 生成。"
     if score >= SIGHTENGINE_UNLIKELY_THRESHOLD:
@@ -524,10 +524,10 @@ def sightengine_verdict(score: float) -> str:
     return "不像 AI 生成。"
 
 
-def sightengine_confidence(score: float) -> str:
-    """把 0-1 的 AI 生成概率显示成百分比（置信度）。"""
-    percent = max(0.0, min(float(score), 1.0)) * 100
-    return f"{percent:.0f}%"
+def sightengine_score(score: float) -> str:
+    """把 0-1 的模型评分显示成两位小数。"""
+    value = max(0.0, min(float(score), 1.0))
+    return f"{value:.2f}"
 
 
 class AIImageDetector(Star):
@@ -1172,7 +1172,7 @@ class AIImageDetector(Star):
         )
 
     def _parse_sightengine_response(self, payload) -> SightengineResult:
-        """从响应里取 AI 生成概率。
+        """从响应里取模型评分。
 
         当前官方响应把分数放在 ``type.ai_generated``；这里同时兼容
         ``genai.score`` / 顶层 ``ai_generated``，避免接口结构微调后直接失效。
@@ -1211,9 +1211,9 @@ class AIImageDetector(Star):
         try:
             value = float(score)
         except (TypeError, ValueError):
-            return SightengineResult(error="响应中缺少 AI 生成概率")
+            return SightengineResult(error="响应中缺少模型评分")
 
-        # 概率理应落在 0-1；异常值直接夹紧，避免显示层出现 120% 之类的数字
+        # 评分理应落在 0-1；异常值直接夹紧，避免显示层出现 1.20 之类的数字
         return SightengineResult(score=max(0.0, min(value, 1.0)))
 
     # ------------------------------------------------------------------ #
@@ -1256,7 +1256,7 @@ class AIImageDetector(Star):
         assert result.score is not None
         return (
             f"视觉模型判断：{sightengine_verdict(result.score)}\n"
-            f"置信度：{sightengine_confidence(result.score)}"
+            f"模型评分：{sightengine_score(result.score)}"
         )
 
     def _message_id(self, event: AstrMessageEvent) -> str:
