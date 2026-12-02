@@ -1,103 +1,74 @@
 # astrbot_plugin_ai_image_detector
 
-**发送 `/AI吗` + 图片，检测图片是否带有 OpenAI 来源水印。**
+发送 `/AI吗` + 图片，检测 OpenAI 来源水印；可选 Sightengine 补充判断。
 
-插件把图片交给 OpenAI 官方的 Content Provenance API，检查其中是否包含 C2PA 内容凭证、SynthID 水印等来源信号，再把结论发回群里。
+## 使用
 
-## 使用教程
-
-### 1. 安装本插件
-
-在 AstrBot 的插件页面装好并启用本插件。
-
-### 2. 配置 OpenAI API Key
-
-打开插件配置，填这一项：
-
-| 配置项 | 值 |
+| 方式 | 操作 |
 | --- | --- |
-| `openai_api_key` | OpenAI API Key（`sk-` 开头） |
-
-直连 `api.openai.com` 不通时再补代理：
-
-| 配置项 | 值 |
-| --- | --- |
-| `proxy` | 例如 `http://127.0.0.1:7890` |
-| `use_env_proxy` | 代理留空时才生效，决定是否沿用系统代理 |
-
-保存后即生效，没生效就到插件卡片上点「重载插件」。
-
-### 3. 使用
-
-图片和 `/AI吗` 放在**同一条消息**里，群聊里先 @机器人：
-
-```text
-[图片] @机器人 /AI吗
-```
-
-也可以**引用**一条图片消息，再发送：
-
-```text
-[引用图片] @机器人 /AI吗
-```
-
-指令大小写不敏感（`/ai吗`、`/Ai吗` 都可以）。私聊里不需要 @机器人。
-
-## 检测结果
-
-| 情况 | 回复 |
-| --- | --- |
-| 检测到水印 | `检测到 OpenAI 水印，图片是 AI 制作。` |
-| 未检测到 | `未检测到 OpenAI 水印。` |
-
-接口返回了模型名就用模型名，例如 `图片是 gpt-image-2 制作。`；取不到时写「AI 制作」。
-
-### 检测明细
-
-开启「附上检测明细」后，结论下面会多一段：
-
-```text
-检测明细：
-来源：C2PA 内容凭证
-状态：已检出
-模型：gpt-image-2
-签发方：OpenAI
-校验：trusted
-```
-
-多个来源信号会各自成块，中间空一行；`模型`、`签发方`、`校验`、`生成时间` 取不到时整行省略。
+| 同条消息 | 图片与 `/AI吗` 一起发送 |
+| 引用消息 | 引用图片消息后发送 `/AI吗` |
 
 ## 配置
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `openai_api_key` | 空 | OpenAI API Key |
-| `api_base` | `https://api.openai.com/v1` | 接口地址，可指向自建网关 |
-| `proxy` | 空 | 代理地址，例如 `http://127.0.0.1:7890` |
-| `use_env_proxy` | 是 | 代理留空时是否沿用系统代理 |
-| `quote_reply` | 是 | 回复时引用触发指令的那条消息 |
+| `api_base` | `https://api.openai.com/v1` | OpenAI 接口地址 |
+| `proxy` | 空 | 代理，例如 `http://127.0.0.1:7890` |
+| `use_env_proxy` | 是 | 代理留空时沿用系统代理 |
+| `ca_bundle` | 空 | 自定义 CA 证书（PEM）路径 |
+| `ssl_verify` | 是 | 校验 HTTPS 证书 |
+| `sightengine_enabled` | 否 | 启用 Sightengine 补充检测 |
+| `sightengine_api_user` | 空 | Sightengine API user |
+| `sightengine_api_secret` | 空 | Sightengine API secret |
+| `quote_reply` | 是 | 引用触发消息 |
 | `reply_with_at` | 否 | 回复时 @ 提问者 |
-| `max_images_per_message` | `1` | 单条消息最多检测几张图（1–5） |
-| `timeout_seconds` | `60` | 请求超时（5–300 秒） |
-| `notify_on_start` | 否 | 请求前先发一条「正在检测…」 |
-| `show_details` | 否 | 结论文案下另起一段，附上检测明细 |
+| `max_images_per_message` | `1` | 最多检测几张（1–5） |
+| `timeout_seconds` | `30` | 请求超时（5–300 秒） |
+| `notify_on_start` | 否 | 检测前先发提示 |
+| `show_details` | 否 | 仅 OpenAI：附检测明细 |
 
-## 常见问题
+### 调用额度
 
-**回复「没有识别到图片」**
+Sightengine API key 可在 [Sightengine 控制台](https://dashboard.sightengine.com/api-credentials) 申请。
 
-图片和 `/AI吗` 不在同一条消息里，或者引用消息里没有图。
+| 项目 | 免费套餐 |
+| --- | --- |
+| 每月上限 | 2000 次操作（约 400 次检测） |
+| 每日上限 | 500 次操作（约 100 次检测） |
+| 单次检测 | 5 次操作 |
 
-**一次发好几张图，只回复了一条**
+OpenAI Content Provenance API 无调用次数上限，但有速率限制。
 
-默认只检测第一张，把 `max_images_per_message` 调大（最大 5）。
+## 回复
 
-## 注意事项
+| 情况 | 回复 |
+| --- | --- |
+| 检测到 OpenAI 水印 | `图片由 OpenAI 的 AI 生成。` |
+| 检测到且有模型名 | `图片由 OpenAI 的 {模型} 生成。` |
+| 未检测到 | `未检测到任何 OpenAI 来源水印。` |
 
-- 图片会被上传到 OpenAI，不要检测涉及隐私、未公开或涉密的内容。
-- **「未检测到」不等于「不是 AI 生成」**。只表示没有找到 OpenAI 支持的来源信号。元数据被平台压缩或二次保存抹掉、水印被削弱、图片来自更早的模型或非 OpenAI 的模型，都可能得到这个结果。结论仅供参考。
-- 插件只处理图片，不处理音频与视频。
+开启 Sightengine 且 OpenAI 未检出时：
 
-## License
+```text
+视觉模型判断：很像 AI 生成。
+置信度：99%
+```
 
-MIT，详见 [LICENSE](LICENSE)。
+| 分数 | 判断 |
+| --- | --- |
+| ≥ 0.8 | 很像 AI 生成。 |
+| 0.4–0.8 | 看不出来。 |
+| < 0.4 | 不像 AI 生成。 |
+
+置信度为 AI 生成概率。
+
+## 注意
+
+- 被审查文件会上传到对应服务器，请勿上传涉密、涉及隐私、违法违规等的文件。
+- 回复「未检测到」或 「不像 AI 生成」等不完全代表不是 AI 生成，结论仅供参考。
+
+## 许可证
+
+MIT
