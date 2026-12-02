@@ -69,6 +69,10 @@ OpenAI Content Provenance API 无调用次数上限，但有速率限制。
 - 被审查文件会上传到对应服务器，请勿上传涉密、涉及隐私、违法违规等的文件。
 - 回复「未检测到」或 「不像 AI 生成」等不完全代表不是 AI 生成，结论仅供参考。
 
+## 致谢
+
+本项目的灵感来自 [@linyuchen](https://github.com/linyuchen) 的 [lucky-lillia-plugin-aiimgdetector](https://github.com/linyuchen/lucky-lillia-plugin-aiimgdetector)，感谢原作者。
+
 ## 许可证
 
 MIT
