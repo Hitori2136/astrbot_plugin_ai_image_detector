@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import json
+import math
 import mimetypes
 import os
 import random
@@ -34,23 +34,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import PurePosixPath
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Image, Plain, Reply
+from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.api.star import Context, Star
-
-try:  # pragma: no cover - openai 是可选依赖，缺失时走内置 HTTP 兜底
-    from openai import AsyncOpenAI
-    from openai import RateLimitError as _OpenAIRateLimitError
-except ImportError:  # pragma: no cover
-    AsyncOpenAI = None  # type: ignore[assignment]
-    _OpenAIRateLimitError = None  # type: ignore[assignment]
-
 
 DEFAULT_API_BASE = "https://api.openai.com/v1"
 #: Sightengine 的 AI 图片检测接口（multipart 上传 + genai 模型）
@@ -61,7 +55,7 @@ SIGHTENGINE_MAX_IMAGE_BYTES = 12 * 1024 * 1024
 #: 视觉模型分数 -> 结论的分界点：>=0.8 很像，>=0.4 看不出来，其余不像
 SIGHTENGINE_LIKELY_THRESHOLD = 0.8
 SIGHTENGINE_UNLIKELY_THRESHOLD = 0.4
-#: 冷却状态按检测来源分开：OpenAI 限流不应连带阻断 Sightengine 补充检测
+#: 各接口独立冷却，补充检测限流时仍可继续检测 OpenAI 水印
 PROVIDER_OPENAI = "openai"
 PROVIDER_SIGHTENGINE = "sightengine"
 #: 触发命令。AstrBot 的指令过滤会去掉开头的 /，这里存不带 / 的形式
@@ -73,6 +67,8 @@ DEFAULT_TIMEOUT = 30
 MAX_IMAGES_HARD_LIMIT = 5
 #: 单张图片的字节上限（图片解析与 base64 解码都受此限制，防止内存被打爆）
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+# 检测结果只含来源信息或模型评分。
+MAX_RESPONSE_BYTES = 1024 * 1024
 
 #: 插件自己发出的请求支持的代理协议
 #: （标准库只支持 http/https；socks5 需要额外依赖，插件不再引入依赖）
@@ -93,8 +89,7 @@ QUOTA_COOLDOWN = 600.0
 SERVER_ERROR_COOLDOWN = 20.0
 #: 冷却时长上限（秒）
 MAX_COOLDOWN = 1800.0
-#: 冷却状态在插件重载后依然有效，避免热重载把限流保护清零
-#: 键是检测来源（PROVIDER_OPENAI / PROVIDER_SIGHTENGINE）
+#: 同一模块内按检测来源记录冷却状态
 _COOLDOWN_UNTIL: dict[str, float] = {}
 _COOLDOWN_REASON: dict[str, str] = {}
 
@@ -126,19 +121,12 @@ _MSG_UNAUTHORIZED = "OpenAI API Key 无效或不匹配，请检查插件配置�
 _MSG_FORBIDDEN = "OpenAI 拒绝了本次请求（可能是 Key 权限不足），暂时无法检测。"
 
 
-# 下面几个提示都直接用字符串拼接生成：
-# 模板一旦和调用处的关键字对不上就会抛异常，或者漏出「{wait}」这类原文。
 def rate_limited_message(wait_text: str, provider: str = "OpenAI") -> str:
-    return (
-        provider
-        + " 接口当前触发调用频率限制，暂时不可用（已自动停止重试），约 "
-        + wait_text
-        + "后再试。"
-    )
+    return f"{provider} 接口限流，请约 {wait_text}后再试。"
 
 
-def cooldown_message(wait_text: str) -> str:
-    return "检测暂时不可用：接口限流冷却中，约 " + wait_text + "后自动恢复。"
+def cooldown_message(wait_text: str, provider: str = "OpenAI") -> str:
+    return f"{provider} 暂时不可用，请约 {wait_text}后再试。"
 
 
 def server_error_message(code: int, provider: str = "OpenAI") -> str:
@@ -180,6 +168,7 @@ MESSAGE_PROXY_UNSUPPORTED = (
     "请改用代理软件提供的 HTTP 端口，或把代理留空。"
 )
 MESSAGE_PROXY_INVALID = "代理配置无效，请检查格式，例如 http://127.0.0.1:7890。"
+MESSAGE_API_BASE_INVALID = "OpenAI 接口地址无效，请检查 api_base。"
 MESSAGE_CA_BUNDLE_INVALID = (
     "CA 证书配置无效：请检查「CA 证书路径」是否为可读的 PEM 文件。"
 )
@@ -201,14 +190,14 @@ _FILENAME_MAX_LENGTH = 120
 
 
 # --------------------------------------------------------------------------- #
-# 限流冷却：模块级状态，插件热重载后依然有效（否则重载即可绕过限流保护）
+# 限流冷却
 # --------------------------------------------------------------------------- #
 def _format_wait(seconds: float) -> str:
-    seconds = max(0.0, float(seconds))
+    seconds = math.ceil(max(0.0, seconds))
     if seconds < 60:
-        return f"{int(seconds)} 秒"
+        return f"{seconds} 秒"
     if seconds < 3600:
-        return f"{int(seconds / 60)} 分钟"
+        return f"{math.ceil(seconds / 60)} 分钟"
     return f"{seconds / 3600:.1f} 小时"
 
 
@@ -264,8 +253,8 @@ def ensure_within_size_limit(size: int) -> None:
         raise ImageTooLargeError(size)
 
 
-class SSLConfigError(ValueError):
-    """自定义 CA 证书无法加载。"""
+class ConfigError(ValueError):
+    """可直接向用户展示的插件配置错误。"""
 
 
 def build_ssl_context(
@@ -290,8 +279,8 @@ def build_ssl_context(
     if ca_bundle:
         try:
             return ssl.create_default_context(cafile=ca_bundle)
-        except (OSError, ssl.SSLError) as exc:
-            raise SSLConfigError(f"unable to load CA bundle: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise ConfigError(MESSAGE_CA_BUNDLE_INVALID) from exc
 
     try:
         import certifi
@@ -335,19 +324,6 @@ def _parse_retry_after(headers) -> float:
         return 0.0
 
 
-def _looks_like_rate_limit(exc: BaseException) -> bool:
-    """判断异常是否属于「限流 / 额度受限」——这类情况绝不能重试。"""
-    if _OpenAIRateLimitError is not None and isinstance(exc, _OpenAIRateLimitError):
-        return True
-    if getattr(exc, "status_code", None) == 429:
-        return True
-    text = f"{exc}".lower()
-    return any(
-        marker in text
-        for marker in ("rate limit", "rate_limit", "429", *_QUOTA_MARKERS)
-    )
-
-
 def is_ssl_verify_error(exc: BaseException) -> bool:
     """判断异常是否由证书链校验失败导致。"""
     reason = getattr(exc, "reason", exc)
@@ -360,35 +336,13 @@ def is_ssl_verify_error(exc: BaseException) -> bool:
     )
 
 
-def _safe_error_message(exc: urllib.error.HTTPError) -> str:
-    """从错误响应体里取出接口的错误描述（脱敏、压成一行、限长）。"""
+def _is_quota_error(exc: urllib.error.HTTPError) -> bool:
+    """仅用错误响应区分额度耗尽和短期限流，不把原文发到聊天里。"""
     try:
-        raw = exc.read().decode("utf-8", "replace")
-    except Exception:  # pragma: no cover - 读取失败时退化为空
-        return ""
-    # 先对整段原始报文脱敏：任何字段里出现密钥都不会被带出去
-    raw = redact(raw)
-    text = raw.strip()
-    if not text:
-        return ""
-    try:
-        payload = json.loads(text)
-        if isinstance(payload, dict):
-            error = payload.get("error")
-            if isinstance(error, dict):
-                parts = [
-                    str(error.get(key))
-                    for key in ("message", "type", "code")
-                    if error.get(key)
-                ]
-                text = " / ".join(parts)
-            elif isinstance(error, str):
-                text = error
-    except json.JSONDecodeError:
-        pass
-    text = redact(text)
-    text = " ".join(text.split())
-    return text[:200]
+        detail = exc.read(8192).decode("utf-8", "replace").lower()
+    except (OSError, HTTPException):
+        return False
+    return any(marker in detail for marker in _QUOTA_MARKERS)
 
 
 def sanitize_filename(name: str, default: str = "image.jpg") -> str:
@@ -414,13 +368,16 @@ def sanitize_filename(name: str, default: str = "image.jpg") -> str:
 
 
 def redact(text: object) -> str:
-    """抹掉文本里的密钥与 URL 认证信息。
-
-    代理地址常写成 ``http://user:password@host:port``，这类文本会经
-    「网络错误：…」「代理配置无效：…」以及日志回给用户，必须先脱敏。
-    """
+    """抹掉文本里的密钥与 URL 认证信息。"""
     cleaned = _URL_CREDENTIALS.sub(lambda m: f"{m.group('scheme')}***@", str(text))
     return _KEY_SHAPED.sub("sk-***", cleaned)
+
+
+def _detail_text(value: object) -> str:
+    """仅展示接口返回的单行文本字段。"""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(redact(value).split())[:120]
 
 
 def validate_proxy(proxy: str) -> str:
@@ -434,9 +391,21 @@ def validate_proxy(proxy: str) -> str:
         return ""
     if "://" not in proxy:
         proxy = f"http://{proxy}"
-    parsed = urllib.parse.urlsplit(proxy)
-    if parsed.scheme.lower() not in PROXY_SCHEMES or not parsed.hostname:
-        raise ValueError(f"unsupported proxy: {redact(proxy)}")
+    try:
+        parsed = urllib.parse.urlsplit(proxy)
+        if (
+            not parsed.hostname
+            or parsed.port == 0
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or any(char.isspace() for char in proxy)
+        ):
+            raise ValueError
+    except ValueError as exc:
+        raise ConfigError(MESSAGE_PROXY_INVALID) from exc
+    if parsed.scheme not in PROXY_SCHEMES:
+        raise ConfigError(MESSAGE_PROXY_UNSUPPORTED)
     return proxy
 
 
@@ -445,8 +414,7 @@ def get_opener(
 ) -> urllib.request.OpenerDirector:
     """按代理与证书配置返回（并缓存）一个 opener。
 
-    - ``proxy`` 为具体地址：显式走该代理，**不**读取系统代理环境变量，
-      也就不会被 NO_PROXY 之类的设置意外截断；
+    - ``proxy`` 为具体地址：使用指定代理，遵循 urllib 的代理例外规则；
     - ``proxy`` 为空串：等价于 ``urlopen`` 的默认行为，沿用系统代理；
     - ``proxy`` 为 :data:`DIRECT_MARKER`：显式直连，忽略系统代理；
     - ``ca_bundle`` 非空时用指定 PEM；否则优先用 certifi 的 CA 包。
@@ -481,7 +449,7 @@ class DetectionResult:
     raw_results: list[dict] = field(default_factory=list)
     #: 命中的信号类型，如 ["c2pa"]
     signals: list[str] = field(default_factory=list)
-    #: 命中的模型名 / 签发方（可能为空）
+    #: 命中的模型名（可能为空）
     models: list[str] = field(default_factory=list)
     #: 出错的简要说明（None 表示调用成功）
     error: str | None = None
@@ -536,8 +504,6 @@ class AIImageDetector(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
         self.config = config or {}
-        #: SDK 一旦调用失败（例如版本过旧）就不再重复尝试
-        self._sdk_unusable = False
         #: 串行化检测请求：冷却检查与请求占位必须原子（见 _check_image）
         self._check_lock: asyncio.Lock | None = None
         #: Sightengine 补充检测单独一把锁，双方互不阻塞
@@ -552,6 +518,19 @@ class AIImageDetector(Star):
 
     def _api_base(self) -> str:
         base = str(self._cfg("api_base", DEFAULT_API_BASE)).strip() or DEFAULT_API_BASE
+        try:
+            parsed = urllib.parse.urlsplit(base)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed.port == 0
+                or parsed.query
+                or parsed.fragment
+                or any(char.isspace() for char in base)
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ConfigError(MESSAGE_API_BASE_INVALID) from exc
         return base.rstrip("/")
 
     def _max_images(self) -> int:
@@ -637,7 +616,7 @@ class AIImageDetector(Star):
         try:
             path = await image.convert_to_file_path()
         except Exception as exc:
-            logger.debug(f"图片转本地路径失败，回落 base64：{exc}")
+            logger.debug(f"图片转本地路径失败，回落 base64：{type(exc).__name__}")
             return await self._resolve_image_via_base64(image)
 
         if not path:
@@ -648,35 +627,42 @@ class AIImageDetector(Star):
         except ImageTooLargeError:
             raise
         except OSError as exc:
-            logger.warning(f"读取图片文件失败：{path}（{exc}）")
+            logger.warning(f"读取图片文件失败，回落 base64：{type(exc).__name__}")
             return await self._resolve_image_via_base64(image)
 
         return data, self._guess_filename(path, raw_path)
 
     async def _resolve_image_via_base64(self, image: Image) -> tuple[bytes, str]:
         encoded = await image.convert_to_base64()
+        return await asyncio.to_thread(self._decode_base64, encoded)
+
+    @staticmethod
+    def _decode_base64(encoded: str) -> tuple[bytes, str]:
+        suffix = ".jpg"
         if encoded.startswith("data:"):
-            header, _, payload = encoded.partition(",")
+            header, _, encoded = encoded.partition(",")
             mime = header[5:].split(";")[0] or "image/jpeg"
             suffix = mimetypes.guess_extension(mime) or ".jpg"
-            # 先按 base64 长度估算解码后大小，避免为超限图片分配大块内存
-            ensure_within_size_limit(len(payload) * 3 // 4)
-            data = base64.b64decode(payload)
-            ensure_within_size_limit(len(data))
-            return data, sanitize_filename(f"image{suffix}")
-        if encoded.startswith("base64://"):
-            encoded = encoded[len("base64://") :]
-        ensure_within_size_limit(len(encoded) * 3 // 4)
-        data = base64.b64decode(encoded)
+        else:
+            encoded = encoded.removeprefix("base64://")
+        # 末尾的填充字符不占用解码后的字节数。
+        if not encoded.isalnum():
+            encoded = "".join(encoded.split())
+        padding = encoded[-2:].count("=")
+        ensure_within_size_limit(len(encoded) * 3 // 4 - padding)
+        data = base64.b64decode(encoded, validate=True)
         ensure_within_size_limit(len(data))
-        return data, "image.jpg"
+        return data, sanitize_filename(f"image{suffix}")
 
     @staticmethod
     def _read_file(path: str) -> bytes:
         """读取图片文件；超过上限时直接拒绝，不把整个文件读进内存。"""
-        ensure_within_size_limit(os.path.getsize(path))
         with open(path, "rb") as handle:
-            data = handle.read()
+            size = os.fstat(handle.fileno()).st_size
+            ensure_within_size_limit(size)
+            data = handle.read(size + 1)
+            if len(data) > size:
+                raise OSError("图片文件在读取期间发生变化")
         # 文件在读取过程中变大等边界情况，以实际读到的长度为准
         ensure_within_size_limit(len(data))
         return data
@@ -717,106 +703,16 @@ class AIImageDetector(Star):
         # 冷却检查、一起打向接口，既放大限流又浪费配额。整段加锁后，
         # 同一时刻只有一次检测在途，后到的调用会看到刚设置的冷却并直接返回。
         async with self._get_check_lock():
-            return await self._check_image_locked(data, filename, api_key)
-
-    async def _check_image_locked(
-        self, data: bytes, filename: str, api_key: str
-    ) -> DetectionResult:
-        remaining = cooldown_remaining()
-        if remaining > 0:
-            # 双重保险：即使调用方漏了检查，也不在冷却期内浪费配额
-            return DetectionResult(
-                notice=cooldown_message(_format_wait(remaining)),
-                error="cooldown",
-                retry_after=remaining,
-            )
-
-        # SDK 无法读取插件的 ca_bundle / ssl_verify 设置；配置了自定义证书
-        # 或关闭校验时直接走 HTTP 实现，避免 SDK 先失败一次。
-        if (
-            AsyncOpenAI is not None
-            and not self._sdk_unusable
-            and not self._ca_bundle()
-            and self._ssl_verify()
-        ):
-            try:
-                return await self._check_image_with_sdk(data, filename, api_key)
-            except Exception as exc:  # noqa: BLE001 - 兜底到 HTTP 实现
-                if _looks_like_rate_limit(exc):
-                    # 限流时绝不能落到 HTTP 再打一次，否则等于双倍消耗配额
-                    return self._sdk_rate_limit_result(exc)
-
-                # 常见情况：环境里的 openai 版本较旧，没有 content_provenance_checks。
-                # AstrBot 会锁定核心已安装的 openai 版本，插件不应也不能升级它，
-                # 因此这里只提示一次并始终使用插件自带的实现。
-                self._sdk_unusable = True
-                logger.info(
-                    f"环境中的 openai SDK 不可用于内容溯源接口（{exc!r}），"
-                    "已改用插件自带的请求实现，功能不受影响。"
+            remaining = cooldown_remaining()
+            if remaining > 0:
+                return DetectionResult(
+                    notice=cooldown_message(_format_wait(remaining)),
+                    error="cooldown",
+                    retry_after=remaining,
                 )
-
-        return await asyncio.to_thread(
-            self._check_image_with_http, data, filename, api_key
-        )
-
-    def _sdk_rate_limit_result(self, exc: Exception) -> DetectionResult:
-        """SDK 抛出的限流/额度异常 -> 与 HTTP 路径一致的提示与冷却。"""
-        status = getattr(exc, "status_code", None)
-        text = f"{exc}"
-        lowered = text.lower()
-        is_quota = status == 403 or any(m in lowered for m in _QUOTA_MARKERS)
-
-        if is_quota:
-            seconds = start_cooldown(QUOTA_COOLDOWN, "insufficient_quota")
-            return DetectionResult(
-                notice=_MSG_QUOTA_EXHAUSTED,
-                error="sdk insufficient_quota",
-                retry_after=seconds,
+            return await asyncio.to_thread(
+                self._check_image_with_http, data, filename, api_key
             )
-
-        wait = 0.0
-        response = getattr(exc, "response", None)
-        if response is not None:
-            wait = _parse_retry_after(getattr(response, "headers", None))
-        if wait <= 0:
-            wait = DEFAULT_RATE_LIMIT_COOLDOWN
-        seconds = start_cooldown(wait, "rate_limited")
-        logger.warning(f"OpenAI SDK 报限流，冷却 {seconds:.0f}s")
-        return DetectionResult(
-            notice=rate_limited_message(_format_wait(seconds)),
-            error="sdk rate_limited",
-            retry_after=seconds,
-        )
-
-    async def _check_image_with_sdk(
-        self, data: bytes, filename: str, api_key: str
-    ) -> DetectionResult:
-        """通过官方 openai SDK 调用（可选路径）。
-
-        需要 ``openai>=3.24.0``（该版本起才有 ``content_provenance_checks``）。
-        关掉 SDK 自带的自动重试，避免限流时重复消耗配额；瞬时故障由
-        ``_check_image_with_http`` 的退避逻辑负责，SDK 失败也会回落到那里。
-
-        客户端持有 httpx 连接池，必须关闭：既要在正常路径关闭，也要在
-        抛异常（例如版本过旧没有该接口）时关闭，否则每次调用都会泄漏连接。
-        """
-        client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=self._api_base(),
-            timeout=self._timeout(),
-            max_retries=0,
-        )
-        try:
-            # SDK 的 multipart 上传依赖文件对象的 name 作为 filename
-            stream = io.BytesIO(data)
-            stream.name = filename
-            response = await client.content_provenance_checks.create(file=stream)
-            payload = (
-                response.model_dump() if hasattr(response, "model_dump") else response
-            )
-        finally:
-            await client.close()
-        return self._parse_response(payload)
 
     def _build_request(self, data: bytes, filename: str, api_key: str):
         """构造一次 Content Provenance multipart 请求。"""
@@ -834,71 +730,61 @@ class AIImageDetector(Star):
                 f"\r\n--{boundary}--\r\n".encode(),
             ]
         )
-        return urllib.request.Request(  # noqa: S310 - 端点来自配置，默认 https
+        request = urllib.request.Request(  # noqa: S310 - 端点来自配置，默认 https
             f"{self._api_base()}/content_provenance_checks",
             data=body,
             method="POST",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-            },
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
+        request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+        return request
 
     def _check_image_with_http(
         self, data: bytes, filename: str, api_key: str
     ) -> DetectionResult:
-        """不依赖 openai SDK 的 multipart 实现（默认路径，标准库即可）。
+        request = self._build_request(data, filename, api_key)
+        try:
+            payload = self._send_request(request, PROVIDER_OPENAI)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return self._http_error_result(exc)
+        except (OSError, HTTPException) as exc:
+            if is_ssl_verify_error(exc):
+                return DetectionResult(notice=MESSAGE_SSL_VERIFY_FAILED)
+            return DetectionResult(error="无法连接 OpenAI，请稍后再试。")
+        return self._parse_response(payload)
 
-        瞬时故障（5xx / 网络错误）最多重试 ``TRANSIENT_RETRY_ATTEMPTS`` 次；
-        限流（429）与额度、鉴权问题**不重试**，直接返回带冷却建议的提示，
-        避免在额度已经受限时继续消耗配额。
-
-        请求经 :func:`get_opener` 发出的 opener，代理配置在进入线程池前就
-        完成了校验，因此这里不会因为配置问题抛异常。
-        """
-        last_result: DetectionResult | None = None
+    def _send_request(self, request: urllib.request.Request, provider: str):
+        """仅在网络或服务端暂时故障时重试。已收到的异常响应不重复上传。"""
         opener = self._get_opener()
-
-        for attempt in range(TRANSIENT_RETRY_ATTEMPTS):
-            request = self._build_request(data, filename, api_key)
+        timeout = self._timeout()
+        for attempt in range(1, TRANSIENT_RETRY_ATTEMPTS + 1):
             try:
-                with opener.open(  # noqa: S310 - 端点来自配置，默认 https
-                    request, timeout=self._timeout()
-                ) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                return self._parse_response(payload)
+                # urllib 会在原请求上设置代理隧道，每次都从初始地址发起请求。
+                with opener.open(copy(request), timeout=timeout) as response:
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+                break
             except urllib.error.HTTPError as exc:
-                result = self._http_error_result(exc)
                 if exc.code < 500:
-                    return result
-                last_result = result
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if is_ssl_verify_error(exc):
-                    return DetectionResult(
-                        notice=MESSAGE_SSL_VERIFY_FAILED,
-                        error="ssl_verify_failed",
-                    )
-                last_result = DetectionResult(
-                    error=f"网络错误：{redact(exc)}"[:200]
-                )
-            except json.JSONDecodeError as exc:
-                last_result = DetectionResult(error=f"响应解析失败：{exc}")
+                    raise
+                if attempt == TRANSIENT_RETRY_ATTEMPTS:
+                    start_cooldown(SERVER_ERROR_COOLDOWN, "server_error", provider)
+                    raise
+                exc.close()
+            except (OSError, HTTPException) as exc:
+                if is_ssl_verify_error(exc) or attempt == TRANSIENT_RETRY_ATTEMPTS:
+                    raise
 
-            if attempt < TRANSIENT_RETRY_ATTEMPTS - 1:
-                wait = RETRY_BACKOFF_BASE * (2**attempt) + random.uniform(0, 0.5)
-                error_hint = last_result.error if last_result else ""
-                logger.warning(
-                    f"Content Provenance 调用失败，{wait:.1f}s 后重试"
-                    f"（{attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS - 1}）：{error_hint}"
-                )
-                time.sleep(wait)
+            wait = RETRY_BACKOFF_BASE * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
+            logger.warning(f"{provider} 请求失败，{wait:.1f}s 后第 {attempt} 次重试")
+            time.sleep(wait)
 
-        assert last_result is not None
-        if last_result.error and last_result.error.startswith("网络错误"):
-            return last_result
-        last_result.retry_after = SERVER_ERROR_COOLDOWN
-        start_cooldown(SERVER_ERROR_COOLDOWN, "server_error")
-        return last_result
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return None
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
 
     def _http_error_result(self, exc: urllib.error.HTTPError) -> DetectionResult:
         """把 HTTP 错误码翻译成「用户看得懂的提示 + 冷却建议」。
@@ -906,24 +792,19 @@ class AIImageDetector(Star):
         401/403/429 属于不会因为重试而好转的情况，一律不重试。
         """
         code = int(exc.code)
-        detail = _safe_error_message(exc)
-        lowered = detail.lower()
-        is_quota = any(marker in lowered for marker in _QUOTA_MARKERS)
-        suffix = f"（{detail}）" if detail else ""
-
         if code == 401:
-            return DetectionResult(notice=_MSG_UNAUTHORIZED + suffix, error=f"HTTP 401")
+            return DetectionResult(notice=_MSG_UNAUTHORIZED, error="HTTP 401")
 
-        if code == 403 and is_quota:
+        if code in (403, 429) and _is_quota_error(exc):
             seconds = start_cooldown(QUOTA_COOLDOWN, "insufficient_quota")
             return DetectionResult(
-                notice=_MSG_QUOTA_EXHAUSTED + suffix,
-                error="HTTP 403 insufficient_quota",
+                notice=_MSG_QUOTA_EXHAUSTED,
+                error=f"HTTP {code} insufficient_quota",
                 retry_after=seconds,
             )
 
         if code == 403:
-            return DetectionResult(notice=_MSG_FORBIDDEN + suffix, error="HTTP 403")
+            return DetectionResult(notice=_MSG_FORBIDDEN, error="HTTP 403")
 
         if code == 429:
             wait = _parse_retry_after(exc.headers)
@@ -932,31 +813,31 @@ class AIImageDetector(Star):
             seconds = start_cooldown(wait, "rate_limited")
             logger.warning(f"Content Provenance 接口限流，冷却 {seconds:.0f}s")
             return DetectionResult(
-                notice=rate_limited_message(_format_wait(seconds)) + suffix,
+                notice=rate_limited_message(_format_wait(seconds)),
                 error="HTTP 429 rate_limited",
                 retry_after=seconds,
             )
 
         if code >= 500:
             return DetectionResult(
-                notice=server_error_message(code) + suffix,
+                notice=server_error_message(code),
                 error=f"HTTP {code}",
                 retry_after=SERVER_ERROR_COOLDOWN,
             )
 
         return DetectionResult(
-            notice=unexpected_status_message(code) + suffix,
+            notice=unexpected_status_message(code),
             error=f"HTTP {code}",
         )
 
     def _parse_response(self, payload) -> DetectionResult:
         """把 API 响应翻译成「是否检测到 OpenAI 水印」。"""
-        if not isinstance(payload, dict):
-            return DetectionResult(error=f"响应格式异常：{payload!r}"[:200])
+        if not isinstance(payload, dict) or payload.get("error"):
+            return DetectionResult(error="OpenAI 返回异常响应。")
 
-        raw_results = payload.get("results") or []
-        if not isinstance(raw_results, list):
-            raw_results = []
+        raw_results = payload.get("results")
+        if not isinstance(raw_results, list) or not raw_results:
+            return DetectionResult(error="OpenAI 未返回检测结果。")
 
         detected_signals: list[str] = []
         models: list[str] = []
@@ -964,48 +845,48 @@ class AIImageDetector(Star):
 
         for item in raw_results:
             if not isinstance(item, dict):
-                continue
-            signal = str(item.get("type") or "unknown")
-            outcome = str(item.get("outcome") or "unknown")
-            label = _SIGNAL_LABELS.get(signal, signal)
+                return DetectionResult(error="OpenAI 检测结果格式异常。")
+            signal = item.get("type")
+            outcome = item.get("outcome")
+            if (
+                not isinstance(signal, str)
+                or signal not in _SIGNAL_LABELS
+                or not isinstance(outcome, str)
+                or outcome not in _OUTCOME_LABELS
+            ):
+                return DetectionResult(error="OpenAI 检测结果格式异常。")
 
-            model = item.get("model")
-            issuer = item.get("issuer")
-            validation = item.get("validation_state")
-            generated_at = item.get("generated_at")
-
-            is_detected = outcome == "detected"
-            if is_detected and signal not in detected_signals:
-                detected_signals.append(signal)
-            # 只收 model：issuer 是签发方（例如 "OpenAI"），拿它当模型名会错
-            if model and str(model) not in models:
-                models.append(str(model))
+            model = ""
+            if outcome == "detected":
+                if signal not in detected_signals:
+                    detected_signals.append(signal)
+                model = _detail_text(item.get("model"))
+                if model and model not in models:
+                    models.append(model)
 
             # 每个来源信号单独成块，字段缺失就整行省略，不写「未知」
             lines = [
-                f"来源：{label}",
-                f"状态：{_OUTCOME_LABELS.get(outcome, outcome)}",
+                f"来源：{_SIGNAL_LABELS[signal]}",
+                f"状态：{_OUTCOME_LABELS[outcome]}",
             ]
             if model:
                 lines.append(f"模型：{model}")
-            if issuer:
-                lines.append(f"签发方：{issuer}")
-            if validation:
-                lines.append(f"校验：{validation}")
-            if generated_at:
-                lines.append(f"生成时间：{generated_at}")
+            for key, label in (
+                ("issuer", "签发方"),
+                ("validation_state", "校验"),
+                ("generated_at", "生成时间"),
+            ):
+                value = _detail_text(item.get(key))
+                if value:
+                    lines.append(f"{label}：{value}")
             blocks.append("\n".join(lines))
-
-        details = "\n\n".join(blocks)
-        if not blocks:
-            details = "API 未返回任何来源信号结果"
 
         return DetectionResult(
             detected=bool(detected_signals),
-            raw_results=[item for item in raw_results if isinstance(item, dict)],
+            raw_results=raw_results,
             signals=detected_signals,
             models=models,
-            details=details,
+            details="\n\n".join(blocks),
         )
 
     # ------------------------------------------------------------------ #
@@ -1030,7 +911,7 @@ class AIImageDetector(Star):
             remaining = cooldown_remaining(PROVIDER_SIGHTENGINE)
             if remaining > 0:
                 return SightengineResult(
-                    notice=cooldown_message(_format_wait(remaining)),
+                    notice=cooldown_message(_format_wait(remaining), "Sightengine"),
                     error="cooldown",
                     retry_after=remaining,
                 )
@@ -1085,64 +966,26 @@ class AIImageDetector(Star):
     def _check_sightengine_with_http(
         self, data: bytes, filename: str, api_user: str, api_secret: str
     ) -> SightengineResult:
-        """标准库实现的 Sightengine 请求；瞬时故障重试，限流/鉴权不重试。"""
-        last_result: SightengineResult | None = None
-        opener = self._get_opener()
-
-        for attempt in range(TRANSIENT_RETRY_ATTEMPTS):
-            request = self._build_sightengine_request(
-                data, filename, api_user, api_secret
-            )
-            try:
-                with opener.open(  # noqa: S310 - 固定官方 https 端点
-                    request, timeout=self._timeout()
-                ) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                return self._parse_sightengine_response(payload)
-            except urllib.error.HTTPError as exc:
-                result = self._sightengine_http_error_result(exc)
-                if exc.code < 500:
-                    return result
-                last_result = result
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if is_ssl_verify_error(exc):
-                    return SightengineResult(
-                        notice=MESSAGE_SSL_VERIFY_FAILED,
-                        error="ssl_verify_failed",
-                    )
-                last_result = SightengineResult(
-                    error=f"网络错误：{redact(exc)}"[:200]
-                )
-            except json.JSONDecodeError as exc:
-                last_result = SightengineResult(error=f"响应解析失败：{exc}")
-
-            if attempt < TRANSIENT_RETRY_ATTEMPTS - 1:
-                wait = RETRY_BACKOFF_BASE * (2**attempt) + random.uniform(0, 0.5)
-                error_hint = last_result.error if last_result else ""
-                logger.warning(
-                    f"Sightengine 调用失败，{wait:.1f}s 后重试"
-                    f"（{attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS - 1}）：{error_hint}"
-                )
-                time.sleep(wait)
-
-        assert last_result is not None
-        if last_result.error and last_result.error.startswith("网络错误"):
-            return last_result
-        last_result.retry_after = SERVER_ERROR_COOLDOWN
-        start_cooldown(SERVER_ERROR_COOLDOWN, "server_error", PROVIDER_SIGHTENGINE)
-        return last_result
+        request = self._build_sightengine_request(data, filename, api_user, api_secret)
+        try:
+            payload = self._send_request(request, PROVIDER_SIGHTENGINE)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return self._sightengine_http_error_result(exc)
+        except (OSError, HTTPException) as exc:
+            if is_ssl_verify_error(exc):
+                return SightengineResult(notice=MESSAGE_SSL_VERIFY_FAILED)
+            return SightengineResult(error="无法连接 Sightengine，请稍后再试。")
+        return self._parse_sightengine_response(payload)
 
     def _sightengine_http_error_result(
         self, exc: urllib.error.HTTPError
     ) -> SightengineResult:
         """把 Sightengine 的 HTTP 错误码翻译成用户提示与冷却建议。"""
         code = int(exc.code)
-        detail = _safe_error_message(exc)
-        suffix = f"（{detail}）" if detail else ""
-
         if code in (401, 403):
             return SightengineResult(
-                notice=MESSAGE_SIGHTENGINE_UNAUTHORIZED + suffix,
+                notice=MESSAGE_SIGHTENGINE_UNAUTHORIZED,
                 error=f"HTTP {code}",
             )
 
@@ -1153,21 +996,20 @@ class AIImageDetector(Star):
             seconds = start_cooldown(wait, "rate_limited", PROVIDER_SIGHTENGINE)
             logger.warning(f"Sightengine 接口限流，冷却 {seconds:.0f}s")
             return SightengineResult(
-                notice=rate_limited_message(_format_wait(seconds), "Sightengine")
-                + suffix,
+                notice=rate_limited_message(_format_wait(seconds), "Sightengine"),
                 error="HTTP 429 rate_limited",
                 retry_after=seconds,
             )
 
         if code >= 500:
             return SightengineResult(
-                notice=server_error_message(code, "Sightengine") + suffix,
+                notice=server_error_message(code, "Sightengine"),
                 error=f"HTTP {code}",
                 retry_after=SERVER_ERROR_COOLDOWN,
             )
 
         return SightengineResult(
-            notice=unexpected_status_message(code, "Sightengine") + suffix,
+            notice=unexpected_status_message(code, "Sightengine"),
             error=f"HTTP {code}",
         )
 
@@ -1178,21 +1020,10 @@ class AIImageDetector(Star):
         ``genai.score`` / 顶层 ``ai_generated``，避免接口结构微调后直接失效。
         """
         if not isinstance(payload, dict):
-            return SightengineResult(error=f"响应格式异常：{payload!r}"[:200])
+            return SightengineResult(error="Sightengine 返回异常响应。")
 
-        if payload.get("status") == "failure":
-            error_block = payload.get("error")
-            if isinstance(error_block, dict):
-                detail = str(
-                    error_block.get("message")
-                    or error_block.get("type")
-                    or "Sightengine 返回失败"
-                )
-            elif error_block:
-                detail = str(error_block)
-            else:
-                detail = "Sightengine 返回失败"
-            return SightengineResult(error=redact(detail)[:200])
+        if payload.get("status", "success") != "success" or payload.get("error"):
+            return SightengineResult(error="Sightengine 补充检测失败。")
 
         score = None
         type_block = payload.get("type")
@@ -1208,13 +1039,15 @@ class AIImageDetector(Star):
         if isinstance(score, dict):
             score = score.get("score", score.get("ai_generated"))
 
+        if score is None:
+            return SightengineResult(error="Sightengine 未返回模型评分。")
         try:
             value = float(score)
-        except (TypeError, ValueError):
-            return SightengineResult(error="响应中缺少模型评分")
-
-        # 评分理应落在 0-1；异常值直接夹紧，避免显示层出现 1.20 之类的数字
-        return SightengineResult(score=max(0.0, min(value, 1.0)))
+        except (TypeError, ValueError, OverflowError):
+            return SightengineResult(error="Sightengine 模型评分无效。")
+        if isinstance(score, bool) or not 0.0 <= value <= 1.0:
+            return SightengineResult(error="Sightengine 模型评分无效。")
+        return SightengineResult(score=value)
 
     # ------------------------------------------------------------------ #
     # 结果文案
@@ -1271,31 +1104,24 @@ class AIImageDetector(Star):
         - ``reply_with_at`` 开启时，在正文前 @ 提问者
         - 两者都关就是普通纯文本回复
         """
-        body = text
-        if self._cfg("reply_with_at", False):
-            body = "@" + str(event.get_sender_name()) + " " + text
-
+        builder = getattr(event, "chain_result", None)
         chain: list = []
         if self._cfg("quote_reply", True):
             message_id = self._message_id(event)
             if message_id:
                 chain.append(Reply(id=message_id))
-        chain.append(Plain(body))
-
-        builder = getattr(event, "chain_result", None)
+        if self._cfg("reply_with_at", False):
+            sender_id = event.get_sender_id()
+            name = event.get_sender_name()
+            if callable(builder) and sender_id and sender_id != "all":
+                chain.append(At(qq=sender_id, name=name))
+                text = " " + text
+            elif name:
+                text = f"@{name} {text}"
         if callable(builder):
+            chain.append(Plain(text))
             return builder(chain)
-        # 极端情况下平台事件没有 chain_result，退化成纯文本
-        return event.plain_result(body)
-
-    @staticmethod
-    def _config_error_message(exc: ValueError) -> str:
-        """把配置类异常翻译成给用户看的提示。"""
-        if isinstance(exc, SSLConfigError):
-            return MESSAGE_CA_BUNDLE_INVALID
-        if "unsupported proxy" in str(exc) or "socks" in str(exc).lower():
-            return MESSAGE_PROXY_UNSUPPORTED
-        return MESSAGE_PROXY_INVALID
+        return event.plain_result(text)
 
     # ------------------------------------------------------------------ #
     # 事件入口
@@ -1309,7 +1135,7 @@ class AIImageDetector(Star):
             logger.info(f"图片超过大小上限，已跳过：{exc}")
             return b"", "", MESSAGE_IMAGE_TOO_LARGE
         except Exception as exc:  # noqa: BLE001 - 任何图片解析异常都提示用户
-            logger.error(f"读取图片失败：{exc!r}")
+            logger.error(f"读取图片失败：{type(exc).__name__}")
             return b"", "", MESSAGE_DOWNLOAD_FAILED
 
     async def _detect_image(
@@ -1319,37 +1145,38 @@ class AIImageDetector(Star):
         api_key: str,
         show_details: bool,
     ) -> tuple[str, float]:
-        """检测一张图片，返回 ``(回复文案, 建议冷却秒数)``。
+        """检测一张图片，返回 ``(回复文案, OpenAI 冷却秒数)``。
 
         OpenAI 水印优先：检测到就直接回复；未检测到且开启 Sightengine 时，
         再用视觉模型补充判断。OpenAI 调用失败时不改用 Sightengine，避免把
         鉴权、额度等问题掩盖成一次普通的视觉检测。
         """
         result = await self._check_image(data, filename, api_key)
-        if not result.ok or result.detected:
-            return self._compose_message(result, show_details), result.retry_after
-        if not self._sightengine_enabled():
+        if not result.ok or result.detected or not self._sightengine_enabled():
             return self._compose_message(result, show_details), result.retry_after
 
         sightengine_result = await self._check_image_with_sightengine(data, filename)
-        return (
-            self._compose_sightengine_message(sightengine_result),
-            sightengine_result.retry_after,
-        )
+        text = self._compose_sightengine_message(sightengine_result)
+        if not sightengine_result.ok:
+            text = self._compose_message(result, show_details) + "\n" + text
+        return text, 0.0
 
     # 指令由 AstrBot 的 CommandFilter 匹配：群聊发送 /AI吗 时会命中 / 唤醒前缀，
     # 不需要额外 @机器人；这里不检查 At 消息段。
     @filter.command(TRIGGER_COMMAND, alias=TRIGGER_COMMAND_ALIASES)
     async def on_image_check(self, event: AstrMessageEvent):
         """收到 /AI吗 指令时检测图片水印。"""
-        # 指令本身不会被交给默认 LLM；这两句是双保险，防止某些管道仍然续接
         should_call_llm = getattr(event, "should_call_llm", None)
         if callable(should_call_llm):
             should_call_llm(False)
+        # AstrBot 每次 yield 都会检查停止标记，须等所有回复发出后再停止传播。
+        async for reply in self._image_replies(event):
+            yield reply
         stop_event = getattr(event, "stop_event", None)
         if callable(stop_event):
             stop_event()
 
+    async def _image_replies(self, event: AstrMessageEvent):
         images = self._collect_images(event)
         if not images:
             yield self._reply_result(event, MESSAGE_NO_IMAGE)
@@ -1393,15 +1220,13 @@ class AIImageDetector(Star):
                 text, retry_after = await self._detect_image(
                     data, filename, api_key, show_details
                 )
-            except ValueError as exc:
-                # 代理等配置问题：提示用户改配置，不要当成"检测失败"的原始报错
+            except ConfigError as exc:
                 logger.warning(f"插件配置有误：{exc}")
-                yield self._reply_result(event, self._config_error_message(exc))
+                yield self._reply_result(event, str(exc))
                 break
             except Exception as exc:  # noqa: BLE001 - 兜底，避免插件崩溃
-                logger.error(f"图片检测失败：{exc!r}")
-                safe = redact(f"{type(exc).__name__}: {exc}")
-                yield self._reply_result(event, "检测失败：" + safe[:200])
+                logger.error(f"图片检测失败：{type(exc).__name__}")
+                yield self._reply_result(event, "图片检测失败，请稍后再试。")
                 continue
 
             yield self._reply_result(event, text)
