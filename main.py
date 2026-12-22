@@ -1089,7 +1089,7 @@ class AIImageDetector(Star):
         assert result.score is not None
         return (
             f"视觉模型判断：{sightengine_verdict(result.score)}\n"
-            f"模型评分：{sightengine_score(result.score)}"
+            f"模型评分：{sightengine_score(result.score)} / 1"
         )
 
     def _message_id(self, event: AstrMessageEvent) -> str:
@@ -1156,9 +1156,8 @@ class AIImageDetector(Star):
             return self._compose_message(result, show_details), result.retry_after
 
         sightengine_result = await self._check_image_with_sightengine(data, filename)
-        text = self._compose_sightengine_message(sightengine_result)
-        if not sightengine_result.ok:
-            text = self._compose_message(result, show_details) + "\n" + text
+        text = self._compose_message(result, show_details)
+        text += "\n" + self._compose_sightengine_message(sightengine_result)
         return text, 0.0
 
     # 指令由 AstrBot 的 CommandFilter 匹配：群聊发送 /AI吗 时会命中 / 唤醒前缀，

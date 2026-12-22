@@ -52,8 +52,9 @@ OpenAI Content Provenance API 无调用次数上限，但有速率限制。
 开启 Sightengine 且 OpenAI 未检出时：
 
 ```text
+未检测到任何 OpenAI 来源水印。
 视觉模型判断：很像 AI 生成。
-模型评分：0.99
+模型评分：0.99 / 1
 ```
 
 | 模型评分 | 判断 |
