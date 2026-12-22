@@ -27,7 +27,7 @@
 | `max_images_per_message` | `1` | 最多检测几张（1–5） |
 | `timeout_seconds` | `30` | 请求超时（5–300 秒） |
 | `notify_on_start` | 否 | 检测前先发提示 |
-| `show_details` | 否 | 仅 OpenAI：附检测明细 |
+| `show_details` | 否 | OpenAI 单独回复时附检测明细 |
 
 ### 调用额度
 

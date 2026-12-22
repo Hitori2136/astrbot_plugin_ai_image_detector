@@ -1156,7 +1156,7 @@ class AIImageDetector(Star):
             return self._compose_message(result, show_details), result.retry_after
 
         sightengine_result = await self._check_image_with_sightengine(data, filename)
-        text = self._compose_message(result, show_details)
+        text = self._compose_message(result, show_details=False)
         text += "\n" + self._compose_sightengine_message(sightengine_result)
         return text, 0.0
 

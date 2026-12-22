@@ -88,7 +88,7 @@
   "show_details": {
     "description": "附上检测明细",
     "type": "bool",
-    "hint": "仅 OpenAI 检测生效。",
+    "hint": "OpenAI 单独回复时生效。",
     "default": false
   }
 }
