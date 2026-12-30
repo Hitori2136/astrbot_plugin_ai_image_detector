@@ -22,23 +22,28 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import math
 import mimetypes
 import os
 import random
 import re
+import socket
 import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from functools import partial
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
+from io import BytesIO
 from pathlib import PurePosixPath
 
 from astrbot.api import logger
@@ -67,6 +72,8 @@ DEFAULT_TIMEOUT = 30
 MAX_IMAGES_HARD_LIMIT = 5
 #: 单张图片的字节上限（图片解析与 base64 解码都受此限制，防止内存被打爆）
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+# 仅限制本地首帧解码的内存开销，原生 GIF 上传无需展开像素。
+MAX_GIF_FRAME_PIXELS = 16 * 1024 * 1024
 # 检测结果只含来源信息或模型评分。
 MAX_RESPONSE_BYTES = 1024 * 1024
 
@@ -119,6 +126,7 @@ _MSG_QUOTA_EXHAUSTED = (
 )
 _MSG_UNAUTHORIZED = "OpenAI API Key 无效或不匹配，请检查插件配置里的 Key。"
 _MSG_FORBIDDEN = "OpenAI 拒绝了本次请求（可能是 Key 权限不足），暂时无法检测。"
+_MSG_PROXY_AUTH = "访问 OpenAI 的代理认证失败（HTTP 407），请检查代理账号和密码。"
 
 
 def rate_limited_message(wait_text: str, provider: str = "OpenAI") -> str:
@@ -257,6 +265,88 @@ class ConfigError(ValueError):
     """可直接向用户展示的插件配置错误。"""
 
 
+class GifFrameError(Exception):
+    """无法为不支持 GIF 的接口提取首帧。"""
+
+
+def _is_gif(data: bytes) -> bool:
+    return data.startswith((b"GIF87a", b"GIF89a"))
+
+
+def _upload_info(data: bytes, filename: str) -> tuple[str, str]:
+    """平台临时文件和裸 base64 的扩展名不可靠，以文件头确定上传格式。"""
+    if _is_gif(data):
+        return "image.gif", "image/gif"
+    mime = mimetypes.guess_type(filename)[0]
+    if mime != "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image.png", "image/png"
+    if mime != "image/jpeg" and data.startswith(b"\xff\xd8\xff"):
+        return "image.jpg", "image/jpeg"
+    if mime != "image/webp" and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image.webp", "image/webp"
+    return filename, mime or "application/octet-stream"
+
+
+def _gif_first_frame_png(data: bytes) -> bytes:
+    """在线程内只解码第 0 帧，保留透明度，不遍历动画。"""
+    try:
+        from PIL import Image as PILImage
+    except ImportError as exc:
+        raise GifFrameError("缺少 Pillow，无法提取 GIF 首帧。") from exc
+
+    try:
+        with PILImage.open(BytesIO(data), formats=("GIF",)) as image:
+            if image.width * image.height > MAX_GIF_FRAME_PIXELS:
+                raise GifFrameError("GIF 首帧像素过多，已跳过首帧检测。")
+            image.seek(0)
+            with BytesIO() as output:
+                image.save(output, format="PNG")
+                return output.getvalue()
+    except PILImage.DecompressionBombError as exc:
+        raise GifFrameError("GIF 首帧像素过多，已跳过首帧检测。") from exc
+    except (OSError, ValueError, EOFError, SyntaxError, IndexError) as exc:
+        raise GifFrameError("无法读取 GIF 首帧，请检查图片是否完整。") from exc
+
+
+def _gif_rejected(payload: object, provider: str) -> bool:
+    """只处理明确的格式错误，避免把鉴权、限流或普通 400 当成不支持 GIF。"""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return False
+    code = str(error.get("code") or error.get("type", "")).lower()
+    if provider == PROVIDER_SIGHTENGINE:
+        # Sightengine 的 10 为格式不支持，14 为文件过大。
+        return code in {"10", "14"}
+    if code in {
+        "unsupported_file_type",
+        "unsupported_file_format",
+        "unsupported_image_type",
+        "unsupported_image_format",
+        "unsupported_media_type",
+        "unsupported_format",
+        "invalid_image_format",
+    }:
+        return True
+    # 部分兼容网关只返回 message。
+    message = str(error.get("message", "")).lower()
+    return re.search(
+        r"\bgifs?\b.{0,32}(?:not supported|unsupported)|"
+        r"(?:unsupported|does not support).{0,32}\bgifs?\b",
+        message,
+    ) is not None
+
+
+def _gif_http_rejected(exc: urllib.error.HTTPError, provider: str) -> bool:
+    if exc.code == 415:
+        return True
+    if exc.code not in (400, 422):
+        return False
+    try:
+        return _gif_rejected(json.loads(exc.read(8192)), provider)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return False
+
+
 def build_ssl_context(
     ca_bundle: str = "", ssl_verify: bool = True
 ) -> ssl.SSLContext:
@@ -324,9 +414,14 @@ def _parse_retry_after(headers) -> float:
         return 0.0
 
 
+def _network_reason(exc: BaseException) -> BaseException | str:
+    # urllib 会包装连接和上传异常。SSLError 自身也有 reason 字段，不能一并拆开。
+    return exc.reason if isinstance(exc, urllib.error.URLError) else exc
+
+
 def is_ssl_verify_error(exc: BaseException) -> bool:
     """判断异常是否由证书链校验失败导致。"""
-    reason = getattr(exc, "reason", exc)
+    reason = _network_reason(exc)
     if isinstance(reason, ssl.SSLCertVerificationError):
         return True
     text = str(exc)
@@ -334,6 +429,67 @@ def is_ssl_verify_error(exc: BaseException) -> bool:
         "CERTIFICATE_VERIFY_FAILED" in text
         or "certificate verify failed" in text
     )
+
+
+def _network_error_label(exc: BaseException) -> str:
+    """仅记录异常类型和系统错误码，异常原文可能带有代理凭据。"""
+    reason = _network_reason(exc)
+    if not isinstance(reason, BaseException):
+        return type(exc).__name__
+    name = type(reason).__name__
+    code = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+    return f"{name}，错误码 {code}" if isinstance(code, int) else name
+
+
+def _openai_network_message(exc: BaseException, timeout: float) -> str:
+    """根据 urllib 底层异常给出排查方向，不回显地址或服务端原文。"""
+    reason = _network_reason(exc)
+    text = str(reason).lower()
+    tunnel = re.search(r"tunnel connection failed(?::\s*(\d{3})\b)?", text)
+    if tunnel:
+        if tunnel[1] == "407":
+            return _MSG_PROXY_AUTH
+        status = f"（HTTP {tunnel[1]}）" if tunnel[1] else ""
+        return f"访问 OpenAI 的代理隧道建立失败{status}，请检查代理设置。"
+    if isinstance(reason, socket.gaierror) or any(
+        hint in text
+        for hint in ("getaddrinfo failed", "name or service not known", "name resolution")
+    ):
+        return "访问 OpenAI 时域名解析失败，请检查 DNS、接口地址和代理地址。"
+    if isinstance(reason, TimeoutError) or "timed out" in text:
+        if "handshake" in text:
+            stage = "TLS 握手"
+        elif "read operation" in text:
+            stage = "读取响应"
+        elif "write operation" in text:
+            stage = "上传"
+        elif isinstance(exc, urllib.error.URLError):
+            stage = "连接或上传"
+        else:
+            stage = "等待响应"
+        return f"OpenAI {stage}超时（{timeout:g} 秒），请检查网络或调大 timeout_seconds。"
+    if isinstance(reason, ssl.SSLError):
+        return "OpenAI TLS 连接失败，请检查接口和代理的协议及端口。"
+    if isinstance(reason, ConnectionRefusedError) or "connection refused" in text:
+        return "连接 OpenAI 时被拒绝，请检查接口或代理的地址、端口及服务状态。"
+    if (
+        getattr(reason, "errno", None) in (errno.ENETUNREACH, errno.EHOSTUNREACH)
+        or "network is unreachable" in text
+        or "no route to host" in text
+    ):
+        return "访问 OpenAI 时网络或主机不可达，请检查服务器网络和代理。"
+    # RemoteDisconnected 同时继承了 ConnectionResetError 和 HTTPException。
+    if isinstance(reason, RemoteDisconnected):
+        return "OpenAI 接口或代理在返回响应前关闭了连接，请检查代理或网关。"
+    if isinstance(reason, ConnectionResetError) or "connection reset" in text:
+        return "OpenAI 连接被对端重置，请检查网络、代理或网关。"
+    if isinstance(reason, (BrokenPipeError, ConnectionAbortedError)):
+        return "OpenAI 连接中断，请检查网络和代理是否稳定。"
+    if isinstance(reason, IncompleteRead):
+        return "OpenAI 响应未接收完整，请检查网络和代理是否稳定。"
+    if isinstance(reason, HTTPException):
+        return "OpenAI HTTP 响应格式异常，请检查接口地址和代理协议。"
+    return f"OpenAI 网络请求异常（{_network_error_label(exc)}），请检查网络和代理。"
 
 
 def _is_quota_error(exc: urllib.error.HTTPError) -> bool:
@@ -459,6 +615,7 @@ class DetectionResult:
     notice: str | None = None
     #: 本次失败建议的冷却秒数，>0 表示应暂停后续调用
     retry_after: float = 0.0
+    gif_first_frame: bool = False
 
     @property
     def ok(self) -> bool:
@@ -477,6 +634,7 @@ class SightengineResult:
     notice: str | None = None
     #: 本次失败建议的冷却秒数，>0 表示应暂停后续调用
     retry_after: float = 0.0
+    gif_first_frame: bool = False
 
     @property
     def ok(self) -> bool:
@@ -580,9 +738,11 @@ class AIImageDetector(Star):
         key = str(self._cfg("openai_api_key", "") or "").strip()
         return key or None
 
-    def _sightengine_enabled(self) -> bool:
-        """Sightengine 补充检测是否开启（默认关闭）。"""
-        return bool(self._cfg("sightengine_enabled", False))
+    def _sightengine_enabled(self, data: bytes) -> bool:
+        """按原始图片决定是否补充检测，旧配置默认不上传 GIF。"""
+        if not self._cfg("sightengine_enabled", False):
+            return False
+        return not _is_gif(data) or self._cfg("sightengine_gif_enabled", False) is True
 
     def _sightengine_credentials(self) -> tuple[str, str]:
         """返回 Sightengine 的 (API user, API secret)，未填写时为空串。"""
@@ -610,7 +770,7 @@ class AIImageDetector(Star):
     async def _resolve_image(self, image: Image) -> tuple[bytes, str]:
         """把消息段里的图片解析成 (字节内容, 建议文件名)。
 
-        返回值中的文件名只用于 multipart 表单，OpenAI 依据内容判断格式。
+        构造 multipart 表单时会根据文件头校正建议文件名和媒体类型。
         """
         raw_path = getattr(image, "path", "") or ""
         try:
@@ -717,7 +877,7 @@ class AIImageDetector(Star):
     def _build_request(self, data: bytes, filename: str, api_key: str):
         """构造一次 Content Provenance multipart 请求。"""
         boundary = f"----AstrBotAIImageDetector{uuid.uuid4().hex}"
-        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        filename, content_type = _upload_info(data, filename)
         body = b"".join(
             [
                 f"--{boundary}\r\n".encode(),
@@ -742,17 +902,63 @@ class AIImageDetector(Star):
     def _check_image_with_http(
         self, data: bytes, filename: str, api_key: str
     ) -> DetectionResult:
-        request = self._build_request(data, filename, api_key)
         try:
-            payload = self._send_request(request, PROVIDER_OPENAI)
+            payload, first_frame = self._send_image(
+                data,
+                filename,
+                PROVIDER_OPENAI,
+                partial(self._build_request, api_key=api_key),
+                first_frame=bool(self._cfg("openai_gif_first_frame", False)),
+            )
+        except GifFrameError as exc:
+            return DetectionResult(error=str(exc))
+        except ImageTooLargeError:
+            return DetectionResult(notice=MESSAGE_IMAGE_TOO_LARGE)
         except urllib.error.HTTPError as exc:
             with exc:
                 return self._http_error_result(exc)
         except (OSError, HTTPException) as exc:
             if is_ssl_verify_error(exc):
+                logger.warning(f"OpenAI 证书校验失败（{_network_error_label(exc)}）")
                 return DetectionResult(notice=MESSAGE_SSL_VERIFY_FAILED)
-            return DetectionResult(error="无法连接 OpenAI，请稍后再试。")
-        return self._parse_response(payload)
+            message = _openai_network_message(exc, self._timeout())
+            logger.warning(f"{_network_error_label(exc)}：{message}")
+            return DetectionResult(error=message)
+        result = self._parse_response(payload)
+        result.gif_first_frame = first_frame
+        return result
+
+    def _send_image(
+        self,
+        data: bytes,
+        filename: str,
+        provider: str,
+        build_request: Callable[[bytes, str], urllib.request.Request],
+        *,
+        first_frame: bool = False,
+        limit: int = MAX_IMAGE_BYTES,
+    ) -> tuple[object, bool]:
+        """各服务独立选择上传内容，返回响应和是否仅检测了 GIF 首帧。"""
+        if not _is_gif(data):
+            return self._send_request(build_request(data, filename), provider), False
+
+        # 两个官方图片接口均原生支持动图，保留原始字节和来源凭证。
+        if not first_frame and len(data) <= limit:
+            try:
+                payload = self._send_request(build_request(data, filename), provider)
+            except urllib.error.HTTPError as exc:
+                if not _gif_http_rejected(exc, provider):
+                    raise
+                exc.close()
+            else:
+                if not _gif_rejected(payload, provider):
+                    return payload, False
+
+        # 仅对当前接口改发一次 PNG，不改变下一项检测使用的原图。
+        png = _gif_first_frame_png(data)
+        if len(png) > limit:
+            raise ImageTooLargeError(len(png), limit)
+        return self._send_request(build_request(png, "image.png"), provider), True
 
     def _send_request(self, request: urllib.request.Request, provider: str):
         """仅在网络或服务端暂时故障时重试。已收到的异常响应不重复上传。"""
@@ -805,6 +1011,9 @@ class AIImageDetector(Star):
 
         if code == 403:
             return DetectionResult(notice=_MSG_FORBIDDEN, error="HTTP 403")
+
+        if code == 407:
+            return DetectionResult(notice=_MSG_PROXY_AUTH, error="HTTP 407")
 
         if code == 429:
             wait = _parse_retry_after(exc.headers)
@@ -899,7 +1108,7 @@ class AIImageDetector(Star):
         if not data:
             return SightengineResult(error="图片内容为空")
 
-        if len(data) > SIGHTENGINE_MAX_IMAGE_BYTES:
+        if len(data) > SIGHTENGINE_MAX_IMAGE_BYTES and not _is_gif(data):
             return SightengineResult(notice=MESSAGE_SIGHTENGINE_IMAGE_TOO_LARGE)
 
         api_user, api_secret = self._sightengine_credentials()
@@ -928,7 +1137,7 @@ class AIImageDetector(Star):
     ):
         """构造一次 Sightengine multipart 请求（凭据放在表单字段里）。"""
         boundary = f"----AstrBotSightengine{uuid.uuid4().hex}"
-        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        filename, content_type = _upload_info(data, filename)
         fields = (
             ("models", SIGHTENGINE_MODEL),
             ("api_user", api_user),
@@ -966,9 +1175,22 @@ class AIImageDetector(Star):
     def _check_sightengine_with_http(
         self, data: bytes, filename: str, api_user: str, api_secret: str
     ) -> SightengineResult:
-        request = self._build_sightengine_request(data, filename, api_user, api_secret)
         try:
-            payload = self._send_request(request, PROVIDER_SIGHTENGINE)
+            payload, first_frame = self._send_image(
+                data,
+                filename,
+                PROVIDER_SIGHTENGINE,
+                partial(
+                    self._build_sightengine_request,
+                    api_user=api_user,
+                    api_secret=api_secret,
+                ),
+                limit=SIGHTENGINE_MAX_IMAGE_BYTES,
+            )
+        except GifFrameError as exc:
+            return SightengineResult(error=str(exc))
+        except ImageTooLargeError:
+            return SightengineResult(notice=MESSAGE_SIGHTENGINE_IMAGE_TOO_LARGE)
         except urllib.error.HTTPError as exc:
             with exc:
                 return self._sightengine_http_error_result(exc)
@@ -976,7 +1198,9 @@ class AIImageDetector(Star):
             if is_ssl_verify_error(exc):
                 return SightengineResult(notice=MESSAGE_SSL_VERIFY_FAILED)
             return SightengineResult(error="无法连接 Sightengine，请稍后再试。")
-        return self._parse_sightengine_response(payload)
+        result = self._parse_sightengine_response(payload)
+        result.gif_first_frame = first_frame
+        return result
 
     def _sightengine_http_error_result(
         self, exc: urllib.error.HTTPError
@@ -1074,6 +1298,8 @@ class AIImageDetector(Star):
         else:
             head = MESSAGE_OPENAI_NOT_DETECTED
 
+        if result.gif_first_frame:
+            head = "OpenAI 仅检测了 GIF 首帧。\n" + head
         if show_details and result.details:
             return head + "\n\n" + MESSAGE_DETAILS_HEADER + "\n" + result.details
         return head
@@ -1087,8 +1313,9 @@ class AIImageDetector(Star):
             return "检测失败：" + str(result.error)
 
         assert result.score is not None
+        scope = "（仅 GIF 首帧）" if result.gif_first_frame else ""
         return (
-            f"视觉模型判断：{sightengine_verdict(result.score)}\n"
+            f"视觉模型判断{scope}：{sightengine_verdict(result.score)}\n"
             f"模型评分：{sightengine_score(result.score)} / 1"
         )
 
@@ -1152,11 +1379,16 @@ class AIImageDetector(Star):
         鉴权、额度等问题掩盖成一次普通的视觉检测。
         """
         result = await self._check_image(data, filename, api_key)
-        if not result.ok or result.detected or not self._sightengine_enabled():
+        if not result.ok or result.detected or not self._sightengine_enabled(data):
             return self._compose_message(result, show_details), result.retry_after
 
         sightengine_result = await self._check_image_with_sightengine(data, filename)
-        text = self._compose_message(result, show_details=False)
+        # 补充检测时，OpenAI 结论只占第一行。
+        text = (
+            "OpenAI 仅检测了 GIF 首帧，未检测到来源水印。"
+            if result.gif_first_frame
+            else MESSAGE_OPENAI_NOT_DETECTED
+        )
         text += "\n" + self._compose_sightengine_message(sightengine_result)
         return text, 0.0
 

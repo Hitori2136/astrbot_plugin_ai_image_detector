@@ -12,6 +12,12 @@
     "hint": "默认官方地址，可改为自建网关。",
     "default": "https://api.openai.com/v1"
   },
+  "openai_gif_first_frame": {
+    "description": "OpenAI 仅检测 GIF 首帧",
+    "type": "bool",
+    "hint": "官方接口支持完整 GIF，默认关闭。仅在网关不支持 GIF 时开启，不影响 Sightengine。",
+    "default": false
+  },
   "proxy": {
     "description": "代理地址",
     "type": "string",
@@ -40,6 +46,12 @@
     "description": "启用 Sightengine 补充检测",
     "type": "bool",
     "hint": "默认关闭。OpenAI 未检出时调用。",
+    "default": false
+  },
+  "sightengine_gif_enabled": {
+    "description": "允许上传 GIF 到 Sightengine",
+    "type": "bool",
+    "hint": "默认关闭，GIF 只做 OpenAI 检测。开启后需同时启用 Sightengine 补充检测，动图可能消耗大量额度。",
     "default": false
   },
   "sightengine_api_user": {
@@ -88,7 +100,7 @@
   "show_details": {
     "description": "附上检测明细",
     "type": "bool",
-    "hint": "OpenAI 单独回复时生效。",
+    "hint": "仅 OpenAI 检测生效。",
     "default": false
   }
 }
